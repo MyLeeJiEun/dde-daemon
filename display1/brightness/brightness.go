@@ -83,10 +83,20 @@ func GetMaxBacklightBrightness() int {
 	if len(controllers) == 0 {
 		return 0
 	}
+
 	maxBrightness := controllers[0].MaxBrightness
-	for _, controller := range controllers {
-		if maxBrightness > controller.MaxBrightness {
-			maxBrightness = controller.MaxBrightness
+	if _curveManager.isChooseBigProduct() {
+		// backLight-max-brightness-choose-big 命中的机型取最大亮度
+		for _, controller := range controllers {
+			if maxBrightness < controller.MaxBrightness {
+				maxBrightness = controller.MaxBrightness
+			}
+		}
+	} else {
+		for _, controller := range controllers {
+			if maxBrightness > controller.MaxBrightness {
+				maxBrightness = controller.MaxBrightness
+			}
 		}
 	}
 	return maxBrightness
@@ -177,10 +187,32 @@ func init() {
 }
 
 func _setBacklight(value float64, controller *displayBl.Controller) error {
+	// 通过曲线函数计算亮度值
 	br := int32(float64(controller.MaxBrightness) * value)
 
+	v, ok := GetBacklightCurveValue(value, controller)
+	if ok {
+		logger.Debugf("Brightness curve value: %v", v)
+		br = v
+	}
+
 	const backlightTypeDisplay = 1
+	logger.Infof("help set brightness %q max %v value %v br %v",
+		controller.Name, controller.MaxBrightness, value, br)
 	return helper.SetBrightness(0, backlightTypeDisplay, controller.Name, br)
+}
+
+// search the backlight devices and prefer the types:
+// firmware -> platform -> raw
+func getBestBacklightController(controllers displayBl.Controllers) *displayBl.Controller {
+	var ret *displayBl.Controller
+	for _, controller := range controllers {
+		if ret == nil || ret.Type > controller.Type {
+			ret = controller
+		}
+	}
+
+	return ret
 }
 
 // backlightControllerCache 背光控制器缓存
@@ -222,12 +254,32 @@ func SetBacklight(brightness float64) error {
 		return fmt.Errorf("no backlight controllers available")
 	}
 
-	for _, controller := range controllers {
-		err := _setBacklight(brightness, controller)
-		if err != nil {
-			logger.Warningf("Failed to set backlight %s: %v", controller.Name, err)
+	return setBacklight(brightness, controllers)
+}
+
+func setBacklight(value float64, controllers displayBl.Controllers) error {
+	best := getBestBacklightController(controllers)
+	if best != nil {
+		if err := _setBacklight(value, best); err == nil {
+			return nil
+		} else {
+			logger.Warningf("failed to set backlight by %s: %v", best.Name, err)
 		}
+	} else {
+		logger.Warning("no backlight controller available")
 	}
+
+	// 有些厂商机器存在写背光文件延时，bug-307835。
+	// 回退路径保留 best controller：同步写入失败后异步重试可能成功。
+	go func() {
+		for _, controller := range controllers {
+			err := _setBacklight(value, controller)
+			if err != nil {
+				logger.Warningf("WARN: failed to set backlight %s: %v", controller.Name, err)
+			}
+		}
+	}()
+
 	return nil
 }
 

@@ -1,3 +1,28 @@
+dde-daemon (6.1.111) unstable; urgency=medium
+
+  * fix: 唤醒后保持节能模式下用户设置的亮度值
+  * test: add 118 unit tests across 12 modules + register 3 pkgs
+  * refactor(keybinding): remove unused module
+  * fix(security): remove shell command execution
+
+ -- zhangkun <zhangkun2@uniontech.com>  Mon, 26 Oct 2026 11:07:02 +0800
+
+dde-daemon (6.1.110) unstable; urgency=medium
+
+  * feat(display1): migrate default brightness curve from startdde
+  * fix(display1): harden brightness curve handling
+
+ -- zhangkun <zhangkun2@uniontech.com>  Wed, 21 Oct 2026 16:43:26 +0800
+
+dde-daemon (6.1.109) unstable; urgency=medium
+
+  * i18n: Updates for project Deepin Desktop Environment (#1275)
+  * fix: create /etc/timezone when it does not exist
+  * fix(bluetooth): receive long filenames within NAME_MAX limit
+  * fix(langselector): install missing language packages
+
+ -- zhangkun <zhangkun2@uniontech.com>  Fri, 16 Oct 2026 10:28:38 +0800
+
 dde-daemon (6.1.108) unstable; urgency=medium
 
   * i18n: Updates for project Deepin Desktop Environment (#1257)

@@ -1,4 +1,4 @@
-// SPDX-FileCopyrightText: 2022 UnionTech Software Technology Co., Ltd.
+// SPDX-FileCopyrightText: 2022 - 2026 UnionTech Software Technology Co., Ltd.
 //
 // SPDX-License-Identifier: GPL-3.0-or-later
 
@@ -15,6 +15,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"sync"
 
 	"github.com/godbus/dbus/v5"
 	hostname1 "github.com/linuxdeepin/go-dbus-factory/system/org.freedesktop.hostname1"
@@ -306,6 +307,41 @@ func getConfigVersion(filename string) (string, error) {
 		return "", err
 	}
 	return string(bytes.TrimSpace(content)), nil
+}
+
+var (
+	dmiBoardNameOnce    sync.Once
+	dmiBoardNameValue   string
+	dmiProductNameOnce  sync.Once
+	dmiProductNameValue string
+)
+
+// getDmiBoardName 获取设备主板名称（DMI board_name）
+func getDmiBoardName() string {
+	const boardNamePath = "/sys/class/dmi/id/board_name"
+	dmiBoardNameOnce.Do(func() {
+		content, err := os.ReadFile(boardNamePath)
+		if err != nil {
+			logger.Warning("failed to read dmi board name:", err)
+			return
+		}
+		dmiBoardNameValue = strings.TrimSpace(string(content))
+	})
+	return dmiBoardNameValue
+}
+
+// getDmiProductName 获取设备产品名称（DMI product_name）
+func getDmiProductName() string {
+	const productNamePath = "/sys/class/dmi/id/product_name"
+	dmiProductNameOnce.Do(func() {
+		content, err := os.ReadFile(productNamePath)
+		if err != nil {
+			logger.Warning("failed to read dmi product name:", err)
+			return
+		}
+		dmiProductNameValue = strings.TrimSpace(string(content))
+	})
+	return dmiProductNameValue
 }
 
 func getComputeChassis() (string, error) {

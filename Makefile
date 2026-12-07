@@ -41,6 +41,8 @@ TEST = \
     ${GOPKG_PREFIX}/clipboard1 \
     ${GOPKG_PREFIX}/clipboard1/mocks \
     ${GOPKG_PREFIX}/common/bluetooth \
+    ${GOPKG_PREFIX}/common/cpuinfo \
+    ${GOPKG_PREFIX}/common/scale \
     ${GOPKG_PREFIX}/common/dsync \
     ${GOPKG_PREFIX}/common/sessionmsg \
     ${GOPKG_PREFIX}/dbus \
@@ -51,11 +53,10 @@ TEST = \
     ${GOPKG_PREFIX}/grub_common \
     ${GOPKG_PREFIX}/grub_gfx \
     ${GOPKG_PREFIX}/housekeeping \
+    ${GOPKG_PREFIX}/image_effect1 \
     ${GOPKG_PREFIX}/inputdevices1 \
     ${GOPKG_PREFIX}/inputdevices1/iso639 \
-    ${GOPKG_PREFIX}/keybinding1 \
-    ${GOPKG_PREFIX}/keybinding1/shortcuts \
-    ${GOPKG_PREFIX}/keybinding1/util \
+    ${GOPKG_PREFIX}/inputdevices1/internal/inputmanager \
     ${GOPKG_PREFIX}/langselector1 \
     ${GOPKG_PREFIX}/lastore1 \
     ${GOPKG_PREFIX}/loader \
@@ -86,6 +87,9 @@ TEST = \
     ${GOPKG_PREFIX}/x_event_monitor1 \
     ${GOPKG_PREFIX}/bin/default-file-manager \
     ${GOPKG_PREFIX}/display1 \
+    ${GOPKG_PREFIX}/display1/brightness \
+    ${GOPKG_PREFIX}/display1/utils \
+    ${GOPKG_PREFIX}/common/fileutil \
     #${GOPKG_PREFIX}/timedate1/zoneinfo \
 
 BINARIES =  \
@@ -106,6 +110,15 @@ BINARIES =  \
 LANGUAGES = $(basename $(notdir $(wildcard misc/po/*.po)))
 
 all: build
+
+WAYLAND_SCANNER ?= go run ../dde-api/cmd/go-wayland-scanner/main.go
+TREELAND_INPUT_MANAGER_XML ?= /usr/share/treeland-protocols/treeland-input-manager-unstable-v1.xml
+
+.PHONY: generate-treeland-input-manager
+generate-treeland-input-manager:
+	$(WAYLAND_SCANNER) -package inputmanager \
+		-o inputdevices1/internal/inputmanager/wayland-treeland-input-manager-unstable-v1-client-protocol.go \
+		"$(TREELAND_INPUT_MANAGER_XML)"
 
 prepare:
 	@mkdir -p out/bin
@@ -156,7 +169,7 @@ build: prepare out/bin/default-terminal out/bin/default-file-manager out/bin/des
 test: prepare
 	env GOPATH="${CURDIR}/${GOPATH_DIR}:${GOPATH}" go test -v ${TEST}
 test-coverage: prepare
-	env GOPATH="${CURDIR}/${GOPATH_DIR}:${GOPATH}" go test -cover -v ./... | awk '$$2 ~ "_${CURDIR}" {print $$2","$$5}' | sed "s:${CURDIR}::g" | sed 's/files\]/0\.0%/g' > coverage.csv
+	env GOPATH="${CURDIR}/${GOPATH_DIR}:${GOPATH}" go test -cover -v ${TEST} | awk '$$2 ~ "${GOPKG_PREFIX}" {print $$2","$$5}' | sed "s:${GOPKG_PREFIX}/::g" | sed 's/files\]/0\.0%/g' > coverage.csv
 
 print_gopath: prepare
 	GOPATH="${CURDIR}/${GOPATH_DIR}:${GOPATH}"
@@ -222,9 +235,6 @@ install: build install-dde-data install-icons
 
 	mkdir -pv ${DESTDIR}${DAEMON_LIBDIR}/service-trigger
 	cp -f misc/service-trigger/*.json ${DESTDIR}${DAEMON_LIBDIR}/service-trigger/
-
-	mkdir -pv ${DESTDIR}${PREFIX}/libexec/dde-daemon/
-	cp -r misc/libexec/dde-daemon/* ${DESTDIR}${PREFIX}/libexec/dde-daemon/
 
 	mkdir -pv ${DESTDIR}${PREFIX}/share/dsg/configs/org.deepin.dde.daemon/
 	cp -r misc/dsg-configs/*.json ${DESTDIR}${PREFIX}/share/dsg/configs/org.deepin.dde.daemon/

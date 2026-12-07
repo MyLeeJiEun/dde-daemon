@@ -5,11 +5,15 @@
 package display1
 
 import (
+	"errors"
 	"fmt"
 	"math"
 	"os"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
+
+	"github.com/godbus/dbus/v5"
 
 	"github.com/linuxdeepin/dde-daemon/display1/brightness"
 	"github.com/linuxdeepin/dde-daemon/display1/utils"
@@ -17,6 +21,235 @@ import (
 
 type InvalidOutputNameError struct {
 	Name string
+}
+
+// initBacklightCurve 初始化背光曲线相关特征配置
+// 与 startdde 保持相同的特征判定逻辑：
+//  1. backLight-max-brightness-choose-big：ProductName 命中列表
+//  2. BoardName 匹配：custom-brightness-curves 配置 boardName 与 DMI 板名匹配
+func (m *Manager) initBacklightCurve() {
+	brightness.SetProductName(getDmiProductName())
+	brightness.SetDeviceBoardName(getDmiBoardName())
+
+	m.getBackLightMaxBrightnessChooseBigConfig()
+	m.getDsgBrightnessPercentage()
+	m.getCustomBrightnessCurves()
+	m.getDefaultBrightnessCurve()
+	m.getMaxBrightnessUnlimited()
+
+	m.refreshMaxBacklightBrightness()
+}
+
+// getDsgBrightnessPercentage 读取实际亮度百分比（取值范围 [50,100]）
+func (m *Manager) getDsgBrightnessPercentage() {
+	percentage := int32(100)
+
+	v, err := m.displayConfigMgr.Value(0, DSettingsKeyBrightnessPercentage)
+	if err != nil {
+		logger.Warning(err)
+	} else {
+		switch vType := v.Value().(type) {
+		case float64:
+			percentage = int32(vType)
+		case int64:
+			percentage = int32(vType)
+		default:
+			logger.Warning("type is wrong!")
+		}
+	}
+
+	// limit min/max value
+	if percentage < 50 {
+		percentage = 50
+	} else if percentage > 100 {
+		percentage = 100
+	}
+	atomic.StoreInt32(&m.dsgBrightnessPercentage, percentage)
+	logger.Info("Brightness percentage value:", percentage)
+}
+
+// refreshMaxBacklightBrightness 重新计算并刷新 MaxBacklightBrightness 属性
+func (m *Manager) refreshMaxBacklightBrightness() {
+	m.setPropMaxBacklightBrightness(uint32(brightness.GetMaxBacklightBrightness()))
+}
+
+// getBackLightMaxBrightnessChooseBigConfig 读取 ProductName 命中后选最大亮度的机型列表
+func (m *Manager) getBackLightMaxBrightnessChooseBigConfig() {
+	v, err := m.displayConfigMgr.Value(0, DSettingsKeyBackLightMaxBrightnessChooseBigConfig)
+	if err != nil {
+		logger.Warning(err)
+		return
+	}
+	itemList, ok := v.Value().([]dbus.Variant)
+	if !ok {
+		logger.Warning("Backlight choose big product names configuration is not a list")
+		return
+	}
+	var list []string
+	for _, i := range itemList {
+		item, ok := i.Value().(string)
+		if !ok {
+			logger.Warning("Backlight choose big product name is not a string")
+			return
+		}
+		list = append(list, item)
+	}
+	m.chooseBigProductNames = list
+	brightness.SetChooseBigProductNames(list)
+	logger.Info("Backlight choose big product names:", list)
+}
+
+// getCustomBrightnessCurves 读取自定义亮度曲线配置
+func (m *Manager) getCustomBrightnessCurves() {
+	v, err := m.displayConfigMgr.Value(0, DSettingsKeyCustomBrightnessCurves)
+	if err != nil {
+		logger.Warning(err)
+		return
+	}
+	jsonStr, ok := v.Value().(string)
+	if !ok {
+		logger.Warning("Custom brightness curves configuration is not a string")
+		return
+	}
+	brightness.SetCustomBrightnessCurves(jsonStr)
+	m.setPropCurveMaxScale(brightness.GetCurrentMaxScale())
+}
+
+// getDefaultBrightnessCurve 读取默认亮度曲线配置
+func (m *Manager) getDefaultBrightnessCurve() {
+	v, err := m.displayConfigMgr.Value(0, DSettingsKeyDefaultBrightnessCurve)
+	if err != nil {
+		logger.Warning(err)
+		return
+	}
+	jsonStr, ok := v.Value().(string)
+	if !ok {
+		logger.Warning("Default brightness curve configuration is not a string")
+		return
+	}
+	brightness.SetDefaultBrightnessCurve(jsonStr)
+}
+
+// getMaxBrightnessUnlimited 读取最大亮度不受限开关，并在 BoardName 匹配时启用
+func (m *Manager) getMaxBrightnessUnlimited() {
+	v, err := m.displayConfigMgr.Value(0, DSettingsKeyMaxBrightnessUnlimited)
+	if err != nil {
+		logger.Warning(err)
+		return
+	}
+	enabled, ok := v.Value().(bool)
+	if !ok {
+		logger.Warning("max-brightness-unlimited is not bool type")
+		return
+	}
+
+	// device board name 已在 initBacklightCurve 中设置
+
+	// 关闭操作不依赖曲线是否可用，必须始终生效，避免曲线被移除后
+	// 已开启的功能无法关闭。
+	if !enabled {
+		if err := m.setMaxBrightnessUnlimited(false); err != nil {
+			logger.Warning(err)
+		}
+		return
+	}
+
+	if !brightness.IsDeviceSupported() {
+		logger.Warningf("Current board %s not match config", getDmiBoardName())
+		return
+	}
+
+	if maxScale := brightness.GetCurrentMaxScale(); maxScale <= 100 {
+		logger.Warningf("Curve scale %d too low", maxScale)
+		return
+	}
+
+	logger.Info("Max brightness unlimited:", enabled)
+
+	// 同步 DBus 属性与受限亮度（setMaxBrightnessUnlimited 内部会触发 resetLimitedBrightness）
+	if err := m.setMaxBrightnessUnlimited(enabled); err != nil {
+		logger.Warning(err)
+	}
+}
+
+// resetLimitedBrightness 根据缩放值变化调整亮度属性值
+func (m *Manager) resetLimitedBrightness() {
+	builtinMonitor := m.getBuiltinMonitor()
+	if builtinMonitor == nil {
+		return
+	}
+	currentBr := builtinMonitor.Brightness
+	var newBr float64
+	maxScale := brightness.GetCurrentMaxScale()
+	if maxScale <= 100 {
+		return
+	}
+	if m.MaxBrightnessUnlimited {
+		newBr = currentBr * 100.0 / float64(maxScale)
+	} else {
+		newBr = currentBr * float64(maxScale) / 100.0
+	}
+	logger.Debugf("Updating brightness property for scale change: %f -> %f", currentBr, newBr)
+
+	if newBr > 1.0 {
+		newBr = 1.0
+		m.SetBrightness(builtinMonitor.Name, newBr)
+	} else {
+		// 切换受限模式时仅更新上报/滑块亮度，不改写背光，保持实际亮度不变；
+		// 只有 newBr 超出 1.0、无法用滑块表示时才在上面的分支把背光限制到最大值。
+		builtinMonitor.setPropBrightnessWithLock(newBr)
+		m.syncPropBrightness()
+	}
+}
+
+// setMaxBrightnessUnlimited 设置最大亮度不受限功能（DBus 属性写回调）
+func (m *Manager) setMaxBrightnessUnlimited(enabled bool) error {
+	logger.Infof("SetMaxBrightnessUnlimited called with: %v", enabled)
+
+	if enabled {
+		boardSupported := brightness.IsDeviceSupported()
+		if !boardSupported {
+			logger.Warningf("Current board %s not match config, cannot enable max brightness limit", getDmiBoardName())
+			return errors.New("board name mismatch: current board not supported")
+		}
+
+		maxScale := brightness.GetCurrentMaxScale()
+		if maxScale <= 100 {
+			logger.Warningf("Curve max scale too small: %d", maxScale)
+			return errors.New("Curve config: max scale too low")
+		}
+	}
+
+	changed := m.MaxBrightnessUnlimited != enabled
+
+	brightness.SetMaxBrightnessUnlimited(enabled)
+
+	if changed {
+		m.MaxBrightnessUnlimited = enabled
+		m.emitPropChangedMaxBrightnessUnlimited(enabled)
+		// 仅在模式实际切换时重新换算滑块亮度，避免 DConfig 回调或重复写入
+		// 对已经调整过的亮度再次缩放。
+		m.resetLimitedBrightness()
+	}
+
+	return nil
+}
+
+// emitPropChangedMaxBrightnessUnlimited 发送 MaxBrightnessUnlimited 属性变化信号
+func (m *Manager) emitPropChangedMaxBrightnessUnlimited(value bool) error {
+	return m.service.EmitPropertyChanged(m, "MaxBrightnessUnlimited", value)
+}
+
+// setPropCurveMaxScale 设置 CurveMaxScale 属性
+func (m *Manager) setPropCurveMaxScale(value int32) {
+	if m.CurveMaxScale != value {
+		m.CurveMaxScale = value
+		m.emitPropChangedCurveMaxScale(value)
+	}
+}
+
+func (m *Manager) emitPropChangedCurveMaxScale(value int32) error {
+	return m.service.EmitPropertyChanged(m, "CurveMaxScale", value)
 }
 
 func (err InvalidOutputNameError) Error() string {
@@ -106,7 +339,13 @@ func (m *Manager) changeBrightness(raised bool) error {
 			logger.Warning(err)
 			continue
 		}
-		successMap[monitor.Name] = unscaleBrightness(br, m.getBrightnessScale())
+		// 配置保存屏幕实际显示值：setBrightness 会把 <=0.1 钳到最低亮度，
+		// 这里同样钳制，避免存入低于最低亮度的值破坏"配置=显示值"的不变量。
+		displayed := br
+		if displayed < minBrightness {
+			displayed = minBrightness
+		}
+		successMap[monitor.Name] = displayed
 	}
 	err := m.saveBrightnessInCfg(successMap)
 	if err != nil {
@@ -122,7 +361,8 @@ func (m *Manager) initBrightness() {
 	configs := m.getSuitableSysMonitorConfigs(m.DisplayMode, monitorsId, monitors)
 	for _, config := range configs {
 		if config.Enabled {
-			m.Brightness[config.Name] = scaleBrightness(config.Brightness, m.getBrightnessScale())
+			// 配置中保存的即屏幕实际显示值，直接使用
+			m.Brightness[config.Name] = config.Brightness
 		}
 	}
 }
@@ -178,6 +418,14 @@ func (m *Manager) isBuiltinMonitor(name string) bool {
 }
 
 func (m *Manager) setMonitorBrightness(monitor *Monitor, brightnessValue float64) error {
+	// 根据dsg调整实际亮度百分比，不在此处量化到整数百分比，避免损失精度
+	percentage := atomic.LoadInt32(&m.dsgBrightnessPercentage)
+	if percentage <= 0 {
+		percentage = 100
+	}
+	brightnessValue = brightnessValue * float64(percentage) / 100.0
+	logger.Debug("setMonitorBrightness reality value:", brightnessValue)
+
 	setter := m.createBrightnessSetter(monitor)
 	if setter == nil {
 		return fmt.Errorf("failed to create brightness setter for monitor %s", monitor.Name)

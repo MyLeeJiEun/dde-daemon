@@ -100,6 +100,13 @@ const (
 	DSettingsKeyTransitionStepPercent     = "transition-step-percent"
 	DSettingsKeyTransitionMinStepInterval = "transition-min-step-interval"
 
+	// 背光曲线配置
+	DSettingsKeyBackLightMaxBrightnessChooseBigConfig = "backLight-max-brightness-choose-big"
+	DSettingsKeyBrightnessPercentage                  = "brightness-percentage"
+	DSettingsKeyCustomBrightnessCurves                = "custom-brightness-curves"
+	DSettingsKeyDefaultBrightnessCurve                = "default-brightness-curve"
+	DSettingsKeyMaxBrightnessUnlimited                = "max-brightness-unlimited"
+
 	customModeDelim              = "+"
 	monitorsIdDelimiter          = ","
 	defaultTemperatureMode       = ColorTemperatureModeNone
@@ -168,16 +175,20 @@ type Manager struct {
 	builtinMonitorMu         sync.Mutex
 	candidateBuiltinMonitors []*Monitor // 候补的
 
+	lidScaleMu      sync.Mutex
+	lidScalePending bool
+
 	monitorMap     map[uint32]*Monitor
 	monitorMapMu   sync.Mutex
 	mm             monitorManager
 	debugOpts      debugOptions
 	redshiftRunner *redshiftRunner
 
-	sessionActive   bool
-	sessionActiveMu sync.RWMutex
-	newSysCfg       *SysRootConfig
-	cursorShowed    bool
+	sessionActive      bool
+	sessionActiveMu    sync.RWMutex
+	pendingApplyConfig bool
+	newSysCfg          *SysRootConfig
+	cursorShowed       bool
 
 	// dconfig com.deepin.Display
 	displayConfigMgr         configManager.Manager
@@ -231,6 +242,10 @@ type Manager struct {
 	ScreenHeight           uint16
 	MaxBacklightBrightness uint32
 
+	// 背光曲线相关属性
+	CurveMaxScale          int32 `prop:"access:r"`
+	MaxBrightnessUnlimited bool  `prop:"access:rw"`
+
 	// TODO 删除下面 2 个色温相关字段
 	// 存在gsetting中的色温模式
 	gsColorTemperatureMode int32
@@ -270,6 +285,10 @@ type Manager struct {
 	sysPower syspower.Power
 
 	dsAutoChangeScaleEnabled bool
+
+	// 背光曲线相关配置
+	dsgBrightnessPercentage int32
+	chooseBigProductNames   []string
 }
 
 type monitorSizeInfo struct {
@@ -295,10 +314,11 @@ func newManager(service *dbusutil.Service) *Manager {
 		unsupportGammaDrmList: []string{
 			"Loongson",
 		},
-		gammaSupportUpdates: make(chan struct{}, 1),
-		gammaSupportCtx:     gammaSupportCtx,
-		gammaSupportCancel:  gammaSupportCancel,
-		isVM:                isVM,
+		gammaSupportUpdates:     make(chan struct{}, 1),
+		gammaSupportCtx:         gammaSupportCtx,
+		gammaSupportCancel:      gammaSupportCancel,
+		isVM:                    isVM,
+		dsgBrightnessPercentage: 100,
 	}
 	if !_greeterMode {
 		m.xsManager = xs.NewXSettings(m.service.Conn())
@@ -377,7 +397,7 @@ func newManager(service *dbusutil.Service) *Manager {
 			m.initScreenRotation()
 
 			logger.Info("Cancel wm blackscreen effect")
-			cmd := exec.Command("/bin/bash", "-c", "dbus-send --print-reply --dest=org.kde.KWin /BlackScreen org.kde.kwin.BlackScreen.setActive boolean:false")
+			cmd := exec.Command("dbus-send", "--print-reply", "--dest=org.kde.KWin", "/BlackScreen", "org.kde.kwin.BlackScreen.setActive", "boolean:false")
 			error := cmd.Run()
 			if error != nil {
 				logger.Warning("Cancel wm blackscreen failed", error)
@@ -422,17 +442,21 @@ func newManager(service *dbusutil.Service) *Manager {
 		}
 		logger.Debug("session active changed", active)
 
-		m.sessionActiveMu.Lock()
-		m.sessionActive = active
-		m.sessionActiveMu.Unlock()
+		pendingApply := m.setSessionActive(active)
 		if !active {
 			m.holdAutoBrightness()
 			return
 		}
 		m.resumeAutoBrightness()
+		if m.syncLidState() {
+			m.updateMonitorsId(nil)
+		}
 		if m.newSysCfg != nil {
 			m.handleSysConfigUpdated(m.newSysCfg)
 			m.newSysCfg = nil
+		}
+		if pendingApply {
+			go m.delayApplyConfig()
 		}
 
 		m.handleTouchscreenChanged()
@@ -516,6 +540,17 @@ func (m *Manager) initDConfig(sysBus *dbus.Conn) {
 			m.getAutoChangeScaleEnabled()
 		case DSettingsKeyCanSetBrightnessDelay:
 			m.getBrightnessDelaySet()
+		case DSettingsKeyBrightnessPercentage:
+			m.getDsgBrightnessPercentage()
+		case DSettingsKeyCustomBrightnessCurves:
+			m.getCustomBrightnessCurves()
+		case DSettingsKeyDefaultBrightnessCurve:
+			m.getDefaultBrightnessCurve()
+		case DSettingsKeyMaxBrightnessUnlimited:
+			m.getMaxBrightnessUnlimited()
+		case DSettingsKeyBackLightMaxBrightnessChooseBigConfig:
+			m.getBackLightMaxBrightnessChooseBigConfig()
+			m.refreshMaxBacklightBrightness()
 		default:
 			break
 		}
@@ -534,6 +569,7 @@ func (m *Manager) loadInitialConfigValues() {
 	m.getBrightnessDelaySet()
 	// ColorTemperatureManual will be loaded from user config via applyColorTempConfig()
 	m.getAutoChangeScaleEnabled()
+	m.initBacklightCurve()
 }
 
 func (m *Manager) getDefaultTemperatureManual() {
@@ -804,7 +840,8 @@ func (m *Manager) handleSysConfigUpdated(newSysConfig *SysRootConfig) {
 							continue
 						}
 
-						err := m.setBrightness(config.Name, scaleBrightness(config.Brightness, m.getBrightnessScale()))
+						// 配置中保存的即屏幕实际显示值，直接恢复
+						err := m.setBrightness(config.Name, config.Brightness)
 						if err != nil {
 							logger.Warning(err)
 						}
@@ -949,6 +986,11 @@ func monitorsRemove(monitors []*Monitor, id uint32) []*Monitor {
 }
 
 func (m *Manager) buildConfigForSingle(monitor *Monitor) SysMonitorConfigs {
+	if !m.lidDisplayResetPending() {
+		if cfg := m.getLidClosedSingleConfig(monitor); cfg != nil {
+			return SysMonitorConfigs{cfg}
+		}
+	}
 	cfg := monitor.toBasicSysConfig()
 	cfg.Enabled = true
 	cfg.Primary = true
@@ -962,6 +1004,46 @@ func (m *Manager) buildConfigForSingle(monitor *Monitor) SysMonitorConfigs {
 	cfg.Rotation = randr.RotationRotate0
 	//cfg.Reflect = 0
 	return SysMonitorConfigs{cfg}
+}
+
+func (m *Manager) getLidClosedSingleConfig(monitor *Monitor) *SysMonitorConfig {
+	builtin := m.getBuiltinMonitor()
+	if builtin == nil || builtin.ID == monitor.ID {
+		return nil
+	}
+	builtin.PropsMu.RLock()
+	closed := builtin.lidClosed
+	builtin.PropsMu.RUnlock()
+	if !closed {
+		return nil
+	}
+
+	var physicalMonitors Monitors
+	for _, item := range m.cloneMonitorMap() {
+		if item.realConnected {
+			physicalMonitors = append(physicalMonitors, item)
+		}
+	}
+	screenCfg := m.getSysScreenConfig(physicalMonitors.getMonitorsId())
+	m.sysConfig.mu.Lock()
+	mode := m.sysConfig.Config.DisplayMode
+	m.sysConfig.mu.Unlock()
+	cfg := screenCfg.getMonitorConfigs(mode, screenCfg.OnlyOneUuid).getByUuid(monitor.uuid)
+	if cfg == nil || !cfg.Enabled {
+		return nil
+	}
+
+	width, height := cfg.Width, cfg.Height
+	swapWidthHeightWithRotation(cfg.Rotation, &width, &height)
+	selected := monitor.selectMode(width, height, cfg.RefreshRate)
+	if selected.isZero() {
+		return nil
+	}
+	width, height = selected.Width, selected.Height
+	swapWidthHeightWithRotation(cfg.Rotation, &width, &height)
+	cfg.Width, cfg.Height, cfg.RefreshRate = width, height, selected.Rate
+	cfg.Name, cfg.X, cfg.Y, cfg.Primary = monitor.Name, 0, 0, true
+	return cfg
 }
 
 func (m *Manager) applyDisplayConfig(mode byte, monitorsId monitorsId, monitorMap map[uint32]*Monitor, setColorTemp bool, options applyOptions) error {
@@ -994,13 +1076,30 @@ func (m *Manager) applyDisplayConfig(mode byte, monitorsId monitorsId, monitorMa
 		// 单屏情况
 		screenCfg := m.getSysScreenConfig(monitorsId)
 
-		needSaveCfg := false
-
 		monitorConfigs := screenCfg.getSingleMonitorConfigs()
-		if len(monitorConfigs) == 0 {
-			// 没有单屏配置
-			needSaveCfg = true
+		needSaveCfg := len(monitorConfigs) == 0
+		resetForLid := m.lidDisplayResetPending() && (needSaveCfg || !screenCfg.LidClosedConfigured)
+		if needSaveCfg && resetForLid {
+			// 显示方案已被清空时，不能继续恢复该外屏上一轮的缩放缓存。
+			m.userCfgMu.Lock()
+			if state := m.userConfig.LidScale; state != nil {
+				delete(state.Factors, monitors[0].uuid)
+				if state.ExternalUUID == monitors[0].uuid {
+					state.ExternalUUID = ""
+				}
+			}
+			m.userCfgMu.Unlock()
+		}
+		if needSaveCfg || resetForLid {
+			// 合盖只临时使用默认显示参数，不覆盖已有 Single 方案及亮度。
+			previous := monitorConfigs.getByUuid(monitors[0].uuid)
 			monitorConfigs = m.buildConfigForSingle(monitors[0])
+			if resetForLid {
+				monitorConfigs[0].Brightness = monitors[0].Brightness
+				if previous != nil {
+					monitorConfigs[0].Brightness = previous.Brightness
+				}
+			}
 		}
 
 		// 应用配置
@@ -1011,6 +1110,7 @@ func (m *Manager) applyDisplayConfig(mode byte, monitorsId monitorsId, monitorMa
 		}
 		if needSaveCfg {
 			screenCfg.setSingleMonitorConfigs(monitorConfigs)
+			screenCfg.LidClosedConfigured = false
 			m.setSysScreenConfig(monitorsId, screenCfg)
 			err = m.saveSysConfig("single")
 			if err != nil {
@@ -1066,7 +1166,37 @@ func (m *Manager) updateMonitorsId(options applyOptions) (changed bool) {
 	return false
 }
 
+func (m *Manager) setSessionActive(active bool) bool {
+	m.sessionActiveMu.Lock()
+	defer m.sessionActiveMu.Unlock()
+
+	m.sessionActive = active
+	if !active {
+		return false
+	}
+	pending := m.pendingApplyConfig
+	m.pendingApplyConfig = false
+	return pending
+}
+
+func (m *Manager) deferApplyConfig() bool {
+	if _greeterMode {
+		return false
+	}
+	m.sessionActiveMu.Lock()
+	defer m.sessionActiveMu.Unlock()
+	if m.sessionActive {
+		return false
+	}
+	m.pendingApplyConfig = true
+	return true
+}
+
 func (m *Manager) delayApplyConfig() {
+	if m.deferApplyConfig() {
+		logger.Debug("defer display config until session is active")
+		return
+	}
 	options := m.getDelayApplyOptions()
 	// NOTE: applyConfig 应在非 X 事件处理的另外一个 goroutine 中进行。
 
@@ -1258,9 +1388,9 @@ func (m *Manager) init() {
 		}
 
 		m.initBuiltinMonitor()
+		m.initLidSwitch()
 		m.monitorsId = m.getMonitorsId()
 		m.updatePropMonitors()
-		m.initLidSwitch()
 
 	} else {
 		// randr 版本低于 1.2
@@ -2265,6 +2395,14 @@ func (m *Manager) save() (err error) {
 	}
 	if len(monitors) == 1 {
 		screenCfg.setSingleMonitorConfigs(configs)
+		if builtin := m.getBuiltinMonitor(); builtin != nil && builtin.ID != monitors[0].ID {
+			builtin.PropsMu.RLock()
+			closed := builtin.lidClosed
+			builtin.PropsMu.RUnlock()
+			if closed {
+				screenCfg.LidClosedConfigured = true
+			}
+		}
 	} else {
 		uuid := getOnlyOneMonitorUuid(m.DisplayMode, monitors)
 		screenCfg.setMonitorConfigs(m.DisplayMode, uuid, configs)
@@ -2549,7 +2687,8 @@ func (m *Manager) applySysMonitorConfigs(mode byte, monitorsId monitorsId, monit
 				}
 			}
 
-			err := m.setBrightness(config.Name, scaleBrightness(config.Brightness, m.getBrightnessScale()))
+			// 配置中保存的即屏幕实际显示值，直接恢复
+			err := m.setBrightness(config.Name, config.Brightness)
 			if err != nil {
 				logger.Warningf("call setBrightness err: %v, config.Name: %s", err, config.Name)
 				monitors := m.getConnectedMonitors()
@@ -2560,7 +2699,7 @@ func (m *Manager) applySysMonitorConfigs(mode byte, monitorsId monitorsId, monit
 					continue
 				}
 
-				err := m.setBrightness(monitor.Name, scaleBrightness(config.Brightness, m.getBrightnessScale()))
+				err := m.setBrightness(monitor.Name, config.Brightness)
 				if err != nil {
 					logger.Warningf("call setBrightness err: %v, monitor.Name: %s", err, monitor.Name)
 				}
@@ -2574,6 +2713,8 @@ func (m *Manager) applySysMonitorConfigs(mode byte, monitorsId monitorsId, monit
 	if err != nil {
 		logger.Warning(err)
 	}
+
+	m.applyLidScale(monitorMap)
 
 	return nil
 }
@@ -3745,6 +3886,21 @@ func (m *Manager) tryToChangeScaleFactor(monitorWidth, monitorHeight uint16) {
 	// x 下拔掉显示器会触发更新操作，高宽均为0
 	if monitorWidth == 0 || monitorHeight == 0 || !m.dsAutoChangeScaleEnabled {
 		return
+	}
+	// 合盖初始化期间由最终显示配置统一设置缩放，避免中间分辨率事件覆盖结果。
+	if m.lidDisplayResetPending() {
+		return
+	}
+	if builtin := m.getBuiltinMonitor(); builtin != nil {
+		m.userCfgMu.Lock()
+		hasExternalScale := m.userConfig.LidScale != nil && m.userConfig.LidScale.ExternalUUID != ""
+		m.userCfgMu.Unlock()
+		builtin.PropsMu.RLock()
+		restoring := hasExternalScale && !builtin.lidClosed
+		builtin.PropsMu.RUnlock()
+		if restoring {
+			return
+		}
 	}
 
 	if m.xsManager == nil {
